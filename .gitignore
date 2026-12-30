@@ -1,0 +1,28 @@
+# 密钥与本机凭据
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# 平台登录会话与实例锁（正常位于 %LOCALAPPDATA%，此处仅作兜底）
+*.bin
+locks/
+
+# 训练产物
+artifacts/
+*.pt
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器与系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
