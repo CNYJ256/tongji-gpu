@@ -226,11 +226,21 @@ print(json.dumps([torch.__file__, sys.version.split()[0], torch.__version__,
             raise RuntimeError("作业启动状态未知，请按原 ID 查询")
 
     if action == "logs":
+        limit = args.get("limit")
+        # UTF-8 takes at most four bytes per character, including CRLF
+        # normalized to a single newline. Leave room for a trailing newline.
+        budget = 256 * 1024
+        if limit:
+            budget = min(budget, 4 * limit + 2)
         with log.open("rb") as stream:
             size = stream.seek(0, os.SEEK_END)
-            stream.seek(max(0, size - 256 * 1024))
-            lines = stream.read(256 * 1024).decode(errors="replace").splitlines()
-        return "\n".join(lines[-args["lines"]:])
+            stream.seek(max(0, size - budget))
+            lines = stream.read(budget).decode(errors="replace").splitlines()
+        tail = "\n".join(lines[-args["lines"]:])
+        if limit:
+            return dict(logs=tail[-limit:], truncated=(
+                size > budget or len(lines) > args["lines"] or len(tail) > limit))
+        return tail
 
     def read():
         return json.loads(status.read_text())
@@ -287,10 +297,11 @@ def inspect_job(execute, job_id, monitor=False):
     return _call(execute, "inspect", job_id=job_id, monitor=monitor)
 
 
-def logs(execute, job_id, lines=100):
-    if lines < 1:
-        raise ValueError("日志行数须为正数")
-    return _call(execute, "logs", job_id=job_id, lines=lines)
+def logs(execute, job_id, lines=100, limit=None):
+    """With a character limit, return logs and truncation status together."""
+    if lines < 1 or (limit is not None and limit < 1):
+        raise ValueError("日志行数和字符上限须为正数")
+    return _call(execute, "logs", job_id=job_id, lines=lines, limit=limit)
 
 
 def setup(execute, cwd, requirements=None):

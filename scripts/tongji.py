@@ -1,6 +1,6 @@
 """同济 AGI Notebook Lab 实例和作业管理。默认仅查询状态。"""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import json
 import warnings
 import getpass
@@ -566,9 +566,23 @@ if target.is_file():
             api('DELETE',route)
             log('测试内核已关闭。')
 
+def emit(data):
+    print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), flush=True)
+
+
+class BriefParser(argparse.ArgumentParser):
+    validated_args = False
+
+    def error(self, message):
+        # argparse's own diagnostics may quote arbitrary argv values.
+        emit(dict(ok=False, state='invalid', error=message if self.validated_args else '参数无效，请检查 --help'))
+        raise SystemExit(2)
+
+
 def parse(argv):
     import manager
-    p = argparse.ArgumentParser(description=__doc__)
+    parser = BriefParser if '--brief' in argv else argparse.ArgumentParser
+    p = parser(description=__doc__)
     p.add_argument('command', choices=['login','status','smoke','run','upload',*manager.COMMANDS],nargs='?',default='status')
     manager.arguments(p)
     p.add_argument('--script', type=Path, help='运行一个受信任的独立 Python 文件')
@@ -590,6 +604,7 @@ def parse(argv):
     p.add_argument('--headless',action='store_true',help='使用本机保存的登录凭证后台运行，凭证失效时直接报错')
     p.add_argument('--browser-login',action='store_true',help='仅用于 login，在浏览器中完成全部登录步骤')
     o=p.parse_args(argv)
+    p.validated_args = True
     if o.browser_login and (o.command != 'login' or o.headless):
         p.error('--browser-login 仅适用于有界面模式的 login')
     manager.validate(p, o)
@@ -644,7 +659,12 @@ def run(page, opts):
     if opts.command == 'status':
         row = resolve_instance(page, opts)
         record_instance(opts)
-        log(opts.task,opts.instance,'已停止' if stopped(row) else '运行中或状态待确认')
+        if opts.brief:
+            opts.result['state'] = ('stopped' if stopped(row) else
+                                    'running' if button(row, 'JupyterLab').is_visible() and
+                                    '运行中' in row.inner_text() else 'unknown')
+        else:
+            log(opts.task,opts.instance,'已停止' if stopped(row) else '运行中或状态待确认')
         return
     created = not opts.instance
     if created:
@@ -740,10 +760,8 @@ def instance_lock(instance, *, on_busy=None):
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def main():
+def session(opts):
     import manager
-    argv = sys.argv[1:]
-    opts = parse(argv)
     if opts.command == 'login' and not opts.headless:
         if opts.browser_login:
             log('请在浏览器中完成登录，凭证保存后窗口会自动关闭。')
@@ -758,6 +776,81 @@ def main():
         finally:
             ctx.close()
             browser.close()
+
+
+def brief_error(exc):
+    # Never return driver errors, arbitrary remote text, paths or command payloads.
+    if isinstance(exc, BrowserError):
+        return '浏览器操作失败，请检查登录和平台状态'
+    if isinstance(exc, KeyboardInterrupt):
+        return '操作被中断'
+    message = str(exc)
+    if message.endswith(LOGIN_HINT):
+        return '登录凭证缺失或已失效，请在交互终端运行 login'
+    if isinstance(exc, FileNotFoundError):
+        return '找不到文件或记录，请核对路径、--workspace 和 --job'
+    if isinstance(exc, FileExistsError):
+        return '目标已存在，请更换路径'
+    if isinstance(exc, TimeoutError):
+        return '操作超时，请核对平台状态'
+    if isinstance(exc, ConnectionError):
+        return '远端连接中断'
+    if re.fullmatch(r'(?:RuntimeError: )?(?:pip|venv|torch GPU 运算检查) (?:超时|失败，退出码 -?[0-9]+)', message):
+        return message
+    for reason in ('拒绝自动接管未停止的实例', '实例已停止或启动时间已改变', '该作业没有当前实例的停机权限',
+                   '未找到匹配的任务和实例 ID', '其他本地进程正在操作这个实例', '作业记录与目标不匹配',
+                   '无法核对启动时间', '无法核对实例启动时间', '无法确认自动停机', '该实例有自动停机作业',
+                   '作业状态无法确认', '作业未成功完成', '远端作业 ID 不匹配', '实例启动时间已改变',
+                   '平台要求额外确认', '实例未确认停止，不能删除', '未确认实例已删除', '需要运行中的实例，请先 start',
+                   '请指定项目工作区目录', '实例记录必须位于项目内，且不得写入技能目录',
+                   '--project 必须指向可上传的项目目录', '项目中未找到依赖文件',
+                   '创建请求未成功', '创建结果待核实', '不能唯一核对新实例', '尚未查到新实例'):
+        if message.startswith(reason):
+            return reason
+    return type(exc).__name__ + '，请核对参数、权限和远端状态'
+
+
+def brief_result(o, error):
+    import manager
+    states = dict(create='running', start='running', stop='stopped', delete='deleted',
+                  login='authenticated')
+    result = dict(ok=error is None, command=o.command,
+                  state='unknown' if error else states.get(o.command, 'succeeded'))
+    if o.command in manager.JOB_COMMANDS:
+        result.update(job=o.job, instance=o.instance, cwd=o.cwd, exit_code=None)
+    if o.command in (*manager.JOB_COMMANDS, 'stop'):
+        result.update(stop_confirmed=getattr(o, 'stop_confirmed', False))
+    for key in (('job',) if o.command in manager.READ else ('instance', 'task', 'job', 'cwd')):
+        if getattr(o, key):
+            result[key] = getattr(o, key)
+    result.update(o.result)
+    if error:
+        result['error'] = brief_error(error)
+        if getattr(o, 'needs_check', False) and not result.get('stop_confirmed'):
+            if o.command == 'watch' or getattr(o, 'launch_attempted', False):
+                result.setdefault('hint', '未确认停机，请立即核对平台状态，重连 watch --job ' + o.job)
+            else:
+                result.setdefault('hint', '请立即核对平台实例状态，勿重复提交')
+        elif o.command == 'exec' and getattr(o, 'launch_attempted', False):
+            result.setdefault('hint', 'exec 不自动停机，请核对实例状态')
+    elif o.detach:
+        result['hint'] = '请保持本机联网'
+    if getattr(o, 'logs_unavailable', False):
+        result.setdefault('hint', '未读取到日志，请稍后使用 logs --job ' + o.job)
+    return result
+
+
+def main():
+    opts = parse(sys.argv[1:])
+    if not opts.brief:
+        return session(opts)
+    try:
+        with open(os.devnull, 'w', encoding='utf-8') as sink, redirect_stdout(sink):
+            session(opts)
+    except (Exception, KeyboardInterrupt) as exc:
+        emit(brief_result(opts, exc))
+        raise SystemExit(1) from None
+    emit(brief_result(opts, None))
 
 
 if __name__ == '__main__':

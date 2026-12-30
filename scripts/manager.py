@@ -15,9 +15,11 @@ COMMANDS = ['create', 'start', 'stop', 'delete', 'download', 'setup', 'exec',
             'resume', 'logs', 'monitor', 'watch']
 READ = ('logs', 'monitor')
 AUTO = ('run', 'resume')
+JOB_COMMANDS = (*AUTO, 'exec', 'watch')
 
 
 def arguments(p):
+    p.add_argument('--brief', action='store_true', help='配合 --headless 输出单行 JSON，默认保留末尾 20 行日志')
     p.add_argument('--cmd', help='在远端运行的命令')
     p.add_argument('--project', type=Path, help='上传到新作业目录的本地项目')
     p.add_argument('--cwd', help='相对远端主目录的工作目录')
@@ -34,6 +36,11 @@ def validate(p, o):
     c = o.command
     o.managed = c in COMMANDS or (c == 'run' and o.cmd is not None) or (
         c == 'upload' and not o.data)
+    o.result = {}
+    if o.brief and not o.managed and c not in ('login', 'status'):
+        p.error('--brief 不支持 run --script、smoke 或 upload --data')
+    if o.brief and not o.headless:
+        p.error('--brief 需要 --headless，首次登录请单独运行 login')
     if not o.managed:
         if any(v is not None for v in (o.local, o.remote, o.project, o.cmd, o.cwd,
                                         o.requirements, o.job, o.lines)) or o.env or o.detach:
@@ -66,8 +73,9 @@ def validate(p, o):
             o.project and c != 'run') or (o.detach and c not in AUTO) or (
             o.requirements is not None and c not in (*AUTO, 'setup')):
         p.error('请检查 --cwd、--project、--detach、--requirements 的适用命令')
-    if o.lines is not None and (c != 'logs' or o.lines <= 0):
-        p.error('--lines 仅用于 logs，且必须为正数')
+    if o.lines is not None and (o.lines <= 0 or not (
+            c == 'logs' or (o.brief and c in JOB_COMMANDS and not o.detach))):
+        p.error('--lines 仅用于 logs 或 --brief 前台作业，且必须为正数')
     for path in (o.cwd, o.remote, o.requirements):
         if path is not None and not relative(path):
             p.error('远端路径必须是相对路径，不能包含 ..')
@@ -194,6 +202,7 @@ def watch_status(tj, o):
         return
     with tj.instance_lock('watch-' + o.job):
         check_owner(tj, load_job(tj, o))
+        o.needs_check = True
         with report_status(tj, o):
             yield
 
@@ -229,7 +238,17 @@ def spawn_watch(tj, o):
     child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
                              env=dict(os.environ, TONGJI_WATCH_JOB=o.job))
+    o.result.update(watcher_pid=child.pid)
     tj.log('后台监控 PID', child.pid, '状态', path, '请保持本机联网。断线后可重连 watch --job', o.job)
+
+
+def tail(tj, execute, o):
+    import jobs
+    if o.brief:
+        data = jobs.logs(execute, o.job, lines=o.lines or 20, limit=4096)
+        o.result.update(logs=data['logs'], truncated=data['truncated'])
+    else:
+        tj.log(jobs.logs(execute, o.job, lines=o.lines or 100))
 
 
 def observe(tj, execute, o):
@@ -238,12 +257,18 @@ def observe(tj, execute, o):
         info = jobs.inspect_job(execute, o.job, monitor=o.command == 'monitor')
         if info.get('job_id') != o.job:
             raise RuntimeError('远端作业 ID 不匹配')
+        o.job_state = info['state'] if info['state'] in (
+            'running', 'succeeded', 'failed', 'timeout', 'lost') else 'unknown'
+        if o.brief:
+            code = info.get('exit_code')
+            o.result.update(state=o.job_state, exit_code=code if isinstance(code, int) else None)
         if o.command == 'monitor':
-            tj.log(json.dumps(info, ensure_ascii=False))
+            if o.brief:
+                o.result['monitor'] = info.get('monitor', '')[-1024:]
+            else:
+                tj.log(json.dumps(info, ensure_ascii=False))
             return
         if hasattr(o, 'report'):
-            o.job_state = info['state'] if info['state'] in (
-                'running', 'succeeded', 'failed', 'timeout', 'lost') else 'unknown'
             o.report('running')
         if info['state'] != 'running':
             tj.log('作业', o.job, info['state'], 'exit_code', info.get('exit_code'))
@@ -252,8 +277,9 @@ def observe(tj, execute, o):
             if o.command == 'watch' and os.getenv('TONGJI_WATCH_JOB') == o.job:
                 return info
             try:
-                tj.log(jobs.logs(execute, o.job, lines=100))
+                tail(tj, execute, o)
             except Exception:
+                o.logs_unavailable = True
                 tj.log('未读取到日志，请稍后使用 logs --job', o.job)
             return info
         time.sleep(5)
@@ -333,7 +359,9 @@ def submit(tj, page, row, o, stamp):
                 save(owner, job)
                 registered = True
             tj.log('作业', o.job, '实例', o.instance, '目录', o.cwd)
+            o.launch_attempted = True
             jobs.launch(execute, o.job, o.cmd, o.cwd, o.variables, o.timeout)
+            o.result.update(state='submitted')
             if not o.detach:
                 info = observe(tj, execute, o)
     except BaseException:
@@ -348,6 +376,7 @@ def submit(tj, page, row, o, stamp):
         try:
             spawn_watch(tj, o)
         except Exception:
+            o.result['hint'] = '后台监控未启动，未确认停机，请执行 watch --job ' + o.job
             tj.log('后台监控未启动，请执行 watch --job', o.job)
             raise
         return
@@ -369,17 +398,21 @@ def operate(tj, page, o, created):
         return
     if c == 'stop':
         if tj.stopped(row):
+            o.stop_confirmed = True
             owner.unlink(missing_ok=True)
             return tj.log('实例已停止', o.instance)
+        o.needs_check = True
         stamp = tj.started_at(row)
         if not stamp:
             raise RuntimeError('无法核对实例启动时间，拒绝停止')
         tj.release(page, o, stamp, None)
+        o.stop_confirmed = True
         owner.unlink(missing_ok=True)
         return
     if c in (*AUTO, 'create', 'start'):
         if tj.stopped(row):
             owner.unlink(missing_ok=True)
+            o.needs_check = True
             stamp = tj.start(page, row, o)
         elif created or c == 'start':
             stamp = tj.wait_started(page, row, o)
@@ -399,14 +432,15 @@ def operate(tj, page, o, created):
             raise RuntimeError('无法核对启动时间，请检查实例 ' + o.instance)
         return submit(tj, page, row, o, stamp)
     with bridge(tj, page, row, o) as (api, execute):
-        if c == 'upload':
-            tj.log('上传 SHA-256', transfer.upload(api, execute, o.local, o.remote))
-        elif c == 'download':
-            tj.log('下载 SHA-256', transfer.download(api, execute, o.remote, o.local))
+        if c in ('upload', 'download'):
+            o.result['sha256'] = (transfer.upload(api, execute, o.local, o.remote) if c == 'upload'
+                                  else transfer.download(api, execute, o.remote, o.local))
+            tj.log('上传 SHA-256' if c == 'upload' else '下载 SHA-256', o.result['sha256'])
         elif c == 'setup':
-            tj.log(jobs.setup(execute, o.cwd or 'code', o.requirements))
+            o.result['environment'] = jobs.setup(execute, o.cwd or 'code', o.requirements)
+            tj.log(o.result['environment'])
         elif c == 'logs':
-            tj.log(jobs.logs(execute, o.job, lines=o.lines or 100))
+            tail(tj, execute, o)
         elif c == 'monitor':
             observe(tj, execute, o)
 
@@ -431,6 +465,7 @@ def dispatch(tj, page, o):
     try:
         if created:
             with tj.instance_lock('create-' + o.task):
+                o.needs_check = True
                 tj.create_instance(page, o)
         with nullcontext() if o.command in READ else tj.instance_lock(o.instance):
             operate(tj, page, o, created)
