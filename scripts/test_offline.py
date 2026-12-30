@@ -93,13 +93,15 @@ def test_project_isolation(tmp):
     import sys
     with patch.object(tj, 'STATE', tmp/'app'/'agi-session.bin'):
         assert tj.parse(['status','--task','test-task','--instance','notebook-test']).out == Path.cwd()/'artifacts'/'tongji-gpu'
-        for argv in (['status'], ['status','--task','t'], ['status','--instance','notebook-t']):
+        assert tj.parse(['status','--instance','notebook-t']).instance == 'notebook-t'
+        assert tj.parse(['smoke','--task','new']).instance is None
+        for argv in (['status'], ['status','--task','t'], ['smoke']):
             try:
                 tj.parse(argv)
             except SystemExit:
                 pass
             else:
-                raise AssertionError('missing task or instance ID accepted')
+                raise AssertionError('missing target accepted')
         child = """
 from pathlib import Path
 import sys

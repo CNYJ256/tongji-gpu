@@ -5,42 +5,51 @@ description: 用户要求用同济 GPU、同济大学 AGI、Tongji Notebook Lab 
 
 # 同济 GPU 训练
 
-以当前项目为工作目录。使用本技能目录下的 `scripts/tongji.py`，不要依赖其他项目、聊天记录或旧版下载包。先辨认用户要查询、上传、准备代码还是实际训练。按请求执行到对应步骤。
+从当前训练项目运行本技能的 `scripts/tongji.py`。仅准备代码时无需登录。查询、上传、训练和测试分别按请求执行，只有训练或测试才占卡。
 
-## 从当前项目运行
+## 登录
 
-以下命令在 Windows PowerShell 中执行，各次命令在同一项目目录执行，重新开 shell 时重设变量。先激活当前项目的 Python 环境（例如 `conda activate <环境名>`），该环境需要安装 Playwright 和 pywin32，本机需安装 Chrome。把尖括号内容换成实际值：本 SKILL.md 所在目录，以及训练工作台任务列表中的任务名和实例 ID。
+Windows PowerShell 使用 Conda 的 `torch` 环境，需已安装 Playwright、pywin32 和 Chrome。把 `$runner` 设为本技能脚本的绝对路径。保持当前目录为用户项目，重新开终端时重设变量。
 
 ```powershell
-$py = 'python'
-$runner = Join-Path '<本 SKILL.md 所在目录>' 'scripts\tongji.py'
+conda activate torch
 $env:PYTHONUTF8 = '1'
-$task = '<任务名>'
-$instance = '<实例 ID>'
-& $py -B -u $runner status --task $task --instance $instance --remember --headless
+$runner = Join-Path '<本 SKILL.md 所在目录>' 'scripts\tongji.py'
+python -B -u $runner login --headless
 ```
 
-- 查状态时运行到此即可。需要登录时，运行 `& $py -B -u $runner status --task $task --instance $instance --remember --login-timeout 900`，保持进程运行，提示用户在弹出的同济统一认证窗口扫码。等进程正常退出再复查无头状态。不要索要聊天中的账号密码、验证码、Cookie 或 Token。仅用户本人在自己的交互终端可选择 `--ask-login`。
-- 每条命令都必须传入用户自己的 `--task` 和 `--instance`。找不到任务或已有任务在运行时先查清状态，避免重复启动、接管或停止别人的训练。
-- 只有用户要求实际训练或测试时才使用占卡命令。先检查项目的训练入口、依赖、数据和保存逻辑。仅上传用户授权放到同济平台的必要代码和数据，排除密钥、.env、个人敏感信息、受限资料、代码仓库元数据等。不能判断上传范围时，先完成本地准备，再澄清具体文件。
+1. 运行器先检查当前 Windows 用户的本机加密会话，有效就直接登录并刷新凭证。后续命令也会自动检查。**不询问是否授权登录，不重复确认已有决定。**
+2. 缺少凭证、无法解密或会话失效时，让用户在本机交互终端运行下行命令。给出已替换成实际路径的命令。账号和密码由用户在终端输入，密码隐藏，只提交一次。如有学校二次验证，由用户在官方页面完成。登录成功后继续原任务。网络或页面错误先查原因，不反复索取密码。
 
-## 适配并执行训练
+   ```powershell
+   python -B -u $runner login
+   ```
 
-优先复用项目原有的训练流程和评估指标。识别本地相对路径和依赖。运行器只上传一个 UTF-8 Python 入口和可选的一个数据文件。多文件项目、已有远端数据、超时参数和故障处理见 [运行细节](references/operations.md)。
+允许在平台页面内复用当前会话凭证调用同源内部接口。勿在聊天中索取账号、密码或令牌，勿把凭证输出到日志或项目文件。
 
-- 让入口通过 `os.environ["TONGJI_DATA"]` 读取数据文件绝对路径，通过 `os.environ["TONGJI_OUTPUT"]` 保存最终权重文件。无数据参数时前者不存在。确保使用加速卡并记录设备、样本数、进度和关键指标。任务结束前正常返回。
-- 在项目中确定实际路径后，选择下列命令之一。只上传时不启动 GPU。已有可用远端数据时优先使用 `--remote-data` 和 `--digest`。记录随机云端文件名与摘要供后续复用。
-- 明确本地输出位置，默认是当前工作目录的 `artifacts/tongji-gpu/`。不要把项目结果写回技能目录。
+## 选择实例
+
+- **指定旧实例**时用 `--instance` 传入该 ID。仅给了旧任务名时，先用项目记录或工作台唯一匹配 ID，重名才询问具体 ID。可同时传 `--task` 核对。不要接管运行中的旧实例。
+- **未指定旧实例**时，新建一个任务，课程固定为“大模型 LoRA 微调（课程示例）”。只传 `--task`，不从历史记录自动选择旧实例。新任务名由用户决定，未提供时只问名称，明确交给你取名时自行命名。
+- 运行器将任务名、实例 ID 和删除状态写入当前项目 `.tongji-gpu/instances/<实例 ID>.json`。从别处调用时传 `--workspace <项目绝对路径>`。实例记录、训练代码和产物都留在用户项目，禁止写入技能目录。查询状态或单独上传不新建实例。
 
 ```powershell
-& $py -B -u $runner upload --task $task --instance $instance --data .\train.csv --remember --headless
-& $py -B -u $runner run --task $task --instance $instance --script .\train.py --data .\train.csv --remember --headless --timeout 3600
+python -B -u $runner status --instance $instance --headless
+python -B -u $runner upload --data .\train.csv --headless
 ```
 
-等待命令完成并读取退出码。用支持长任务的进程会话持续接收日志，避免因工具超时终止训练。失败时先检查上传记录和实例状态，避免重复耗卡。不要把登录信息写入项目日志。
+## 训练与验证
 
-## 验收和释放
+先检查训练入口、依赖、数据和保存逻辑。只上传必要且可分享的代码和数据，排除密钥、个人敏感信息及仓库元数据。入口为单个 UTF-8 Python 文件，用 `os.environ["TONGJI_DATA"]` 读取可选数据文件，用 `os.environ["TONGJI_OUTPUT"]` 保存最终权重。打印设备、进度和指标，正常返回。复用远端数据、多文件项目及排错见[运行细节](references/operations.md)。
 
-- `run` 和 `smoke` 会在退出时尝试关闭内核并直接停止此次启动的实例。再次执行无头 `status`，确认显示“已停止”。若停机未确认，立即告知用户，核实是否为本次实例后通过[训练工作台](https://agi.tongji.edu.cn/model-training/notebook)处理。不要把进程退出当作显卡已释放。
-- 自动回传上限为 16 MiB。核实日志中的校验结果与本地文件，按项目模型定义在 CPU 上验证可信权重。若只保存在云端，报告实际远端路径并明确尚未下载。报告训练指标及对应数据划分、输出位置、云端留存和最终停机状态。
+以下示例按需选一条，将 `$task` 或 `$instance` 替换为实际值。测试自定义入口时给 `run` 加 `--test`。
 
+```powershell
+python -B -u $runner run --task $task --script .\train.py --data .\train.csv --headless --timeout 3600
+python -B -u $runner run --instance $instance --script .\train.py --headless
+python -B -u $runner smoke --task $task --headless
+```
+
+- 保持进程运行并读取日志、退出码。默认下载到项目 `artifacts/tongji-gpu/`。超过 16 MiB 时，远端训练脚本在 `~/my-files/` 分片，运行器逐片下载并校验，合并后复核大小和整文件 SHA-256。检查本地文件，用项目模型在 CPU 上加载可信权重。
+- 训练结束关闭内核并停机。普通训练保留实例。`smoke` 和 `run --test` 只删除本次新建且已确认停机的测试实例，保留用户指定的旧实例。核对删除日志和项目记录。保留的实例可用 `status` 复查。
+- 若启动、停机或删除状态不明，立即用任务名和 ID 核对[训练工作台](https://agi.tongji.edu.cn/model-training/notebook)，避免重复提交，及时处理本次实例并告知用户。报告指标及数据划分、本地路径、云端留存和释放结果。

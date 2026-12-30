@@ -1,11 +1,11 @@
 """同济 AGI Notebook Lab 单任务运行器。默认仅查询状态。"""
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import json
 import warnings
 import getpass
-import base64
 import hashlib
+import inspect
 import os
 import re
 import signal
@@ -15,8 +15,13 @@ import uuid
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright, Error as BrowserError
+from weights import export_weights, receive_weights
 
 PORTAL = 'https://agi.tongji.edu.cn/model-training/notebook'
+COURSE = '大模型 LoRA 微调（课程示例）'
+TASK_API = 'https://agi.tongji.edu.cn/api/v1/training/notebook-tasks'
+SKILL_DIR = Path(__file__).resolve().parents[1]
+LOGIN_HINT = f'请在本机交互终端执行 python -B -u "{Path(__file__).resolve()}" login，输入同济账号和密码（密码隐藏）。'
 BRIDGE = r'''// Runs inside this task's JupyterLab page. Browser session credentials stay there.
 async ({base, op, route, method, body, kernel, code, id}) => {
   if (location.origin !== 'https://agi.tongji.edu.cn' ||
@@ -130,7 +135,14 @@ def recall_state():
     if not STATE.is_file():
         return None
     import win32crypt
-    return json.loads(win32crypt.CryptUnprotectData(STATE.read_bytes(),None,None,None,1)[1])
+    import pywintypes
+    try:
+        state = json.loads(win32crypt.CryptUnprotectData(STATE.read_bytes(),None,None,None,1)[1])
+    except (pywintypes.error, ValueError):
+        return None
+    if isinstance(state,dict) and all(isinstance(state.get(k),list) for k in ('cookies','origins')):
+        return state
+    return None
 
 
 def password_login(page):
@@ -166,6 +178,7 @@ def password_login(page):
 
 
 def wait_login(page, opts):
+    """有本机保存的登录凭证就直接进入平台；凭证失效时在终端输入账号密码。"""
     if page.url.split('?')[0] != PORTAL:
         page.goto(PORTAL, wait_until='domcontentloaded', timeout=60000)
     end = time.monotonic()+(30 if opts.headless else opts.login_timeout)
@@ -173,8 +186,8 @@ def wait_login(page, opts):
     while time.monotonic() < end:
         url = page.url.split('?')[0]
         if url==PORTAL and button(page,'创建任务').is_visible():
-            if opts.remember:
-                protect_state(page.context,page)
+            # 每次成功进入平台都刷新本机凭证，避免临近过期时反复要求重新登录。
+            protect_state(page.context,page)
             return
         if url=='https://agi.tongji.edu.cn/login' and not clicked:
             sso=page.get_by_role('button',name=re.compile(r'^统一身份认证登录'))
@@ -183,21 +196,123 @@ def wait_login(page, opts):
                 sso.click()
                 continue
         if url==IAM_PAGE and not submitted and page.locator('form#authen1Form:visible').count():
-            if opts.ask_login:
-                submitted=True
-                password_login(page)
-                end=time.monotonic()+(25 if opts.headless else opts.login_timeout)
-                continue
-            if opts.headless:
-                raise RuntimeError('登录已失效。请运行 python tongji.py status --remember 或使用 --ask-login。')
-        if not opts.headless and not notified and url!=PORTAL:
-            log('请在同济统一认证窗口完成登录或额外验证。')
+            if opts.headless or not sys.stdin.isatty():
+                raise RuntimeError('登录凭证缺失或已失效。'+LOGIN_HINT)
+            # 有界面模式下直接使用统一认证表单，密码隐藏输入，只提交一次。
+            submitted=True
+            password_login(page)
+            end=time.monotonic()+opts.login_timeout
+            continue
+        if submitted and not notified and url.startswith(IAM+'/'):
+            log('如需验证码或二次验证，请在统一认证窗口完成。')
             notified=True
         if url.startswith('https://agi.tongji.edu.cn/') and url!=PORTAL and (
                 page.get_by_role('button',name='账号与个人信息').is_visible()):
             page.goto(PORTAL,wait_until='domcontentloaded')
         page.wait_for_timeout(600)
     raise TimeoutError('未完成认证，请使用有界面模式检查登录、验证码或二次验证。')
+
+
+def record_path(workspace, instance):
+    root = workspace.resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError('请指定项目工作区目录')
+    folder = root / '.tongji-gpu' / 'instances'
+    path = folder / (instance + '.json')
+    resolved = path.resolve()
+    if (not resolved.is_relative_to(root) or resolved.is_relative_to(SKILL_DIR)
+            or root.is_relative_to(SKILL_DIR) or path.is_symlink()):
+        raise ValueError('实例记录必须位于项目内，且不得写入技能目录。请指定 --workspace <项目目录>')
+    folder.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def record_instance(opts, deleted=False):
+    path = record_path(opts.workspace, opts.instance)
+    record = dict(task=opts.task, instance=opts.instance, deleted=deleted)
+    tmp = path.with_suffix('.'+uuid.uuid4().hex+'.tmp')
+    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
+    tmp.replace(path)
+    log('实例记录', path)
+
+
+def task_list(page):
+    """Read the portal's own paginated response without exporting session credentials."""
+    def read(action):
+        with page.expect_response(lambda r: r.url.split('?')[0] == TASK_API and
+                                  r.request.method == 'GET') as reply:
+            action()
+        data = reply.value.json()['data']
+        return data
+
+    data = read(lambda: button(page, '刷新').click())
+    while True:
+        yield from data['list']
+        if data['page'] * data['page_size'] >= data['total']:
+            return
+        previous = data['page']
+        data = read(lambda: page.locator('.el-pagination .btn-next').click())
+        if data['page'] != previous + 1:
+            raise RuntimeError('任务列表分页发生变化，请重新核对实例')
+
+
+def resolve_instance(page, opts):
+    row = next((x for x in task_list(page) if x['container_name'] == opts.instance), None)
+    if not row or (opts.task and row['task_name'] != opts.task):
+        raise RuntimeError('未找到匹配的任务和实例 ID')
+    opts.task = row['task_name']
+    return task_row(page, opts)
+
+
+def create_instance(page, opts):
+    # Same names are legal on AGI. Only follow the task_id returned by this POST.
+    button(page, '创建任务').click()
+    page.wait_for_url('https://agi.tongji.edu.cn/model-training/create-notebook')
+    page.get_by_placeholder('请输入任务名称').fill(opts.task)
+    page.locator('.plan-card.is-checked').get_by_text('免费包', exact=True).wait_for()
+    page.locator('.el-select:visible').click()
+    page.get_by_role('option', name=COURSE, exact=True).click()
+    page.get_by_text(re.compile(r'^K100_AI\s*x\s*1$')).first.wait_for()
+    log('提交新任务', opts.task, COURSE)
+    with page.expect_response(lambda r: r.url.split('?')[0] == TASK_API and
+                              r.request.method == 'POST', timeout=30000) as reply:
+        button(page, '创建任务').click()
+    response = reply.value
+    if not response.ok:
+        raise RuntimeError('创建请求未成功，请先核对工作台，勿重复提交')
+    payload = response.json()
+    result = payload.get('data')
+    if str(payload.get('code')) != '200' or not isinstance(result, dict) or not result.get('task_id'):
+        raise RuntimeError('创建结果待核实，请先检查工作台，勿重复提交')
+    for _ in range(10):
+        page.goto(PORTAL, wait_until='domcontentloaded')
+        item = next((x for x in task_list(page) if x['task_id'] == result['task_id']), None)
+        if item and item.get('container_name'):
+            instance = item['container_name']
+            if (item['task_name'] != opts.task or item['course_name'] != COURSE
+                    or not re.fullmatch('notebook-[a-zA-Z0-9-]+', instance)):
+                raise RuntimeError('不能唯一核对新实例，已停止后续操作，请检查工作台')
+            opts.instance = instance
+            log('新实例', opts.task, instance)
+            return
+        page.wait_for_timeout(1000)
+    raise RuntimeError('尚未查到新实例，请检查工作台，勿重复创建')
+
+
+def delete_test_instance(page, opts):
+    row = task_row(page, opts)
+    if not stopped(row):
+        raise RuntimeError('测试实例未确认停止，不能删除')
+    button(row, '删除').click()
+    dialog = page.locator('[role=dialog]:visible, [role=alertdialog]:visible')
+    dialog.get_by_text(opts.task, exact=False).first.wait_for()
+    dialog.get_by_role('button', name=re.compile('^(确认删除|确定删除|删除|确认|确定)$')).click()
+    dialog.wait_for(state='hidden')
+    page.goto(PORTAL, wait_until='domcontentloaded')
+    if any(x['container_name'] == opts.instance for x in task_list(page)):
+        raise RuntimeError('未确认测试实例已删除')
+    record_instance(opts, deleted=True)
+    log('已确认删除测试实例', opts.task, opts.instance)
 
 
 def task_row(page, opts):
@@ -223,6 +338,10 @@ def started_at(row):
 def start(page, row, opts):
     log('提交启动，等待实例运行')
     button(row,'启动').click(timeout=8000)
+    return wait_started(page, row, opts)
+
+
+def wait_started(page, row, opts):
     deadline = time.monotonic()+opts.start_timeout
     while time.monotonic()<deadline:
         if button(row,'JupyterLab').is_visible() and '运行中' in row.inner_text():
@@ -240,7 +359,7 @@ def release(page, opts, stamp, previous):
     for attempt in range(3):
         try:
             page.goto(PORTAL, wait_until='domcontentloaded', timeout=25000)
-            row = task_row(page,opts)
+            row = resolve_instance(page,opts)
             if stopped(row):
                 if stamp or attempt > 0:
                     log('已确认停止，平台显示启动按钮。')
@@ -376,7 +495,7 @@ def train(lab, opts, base, source):
         return call('rest',method=method,route=route,body=body)
 
     name = api('GET','kernelspecs')['default']
-    log('Jupyter 会话已授权，内核',name)
+    log('Jupyter 内核',name)
     tag = 'pw-'+uuid.uuid4().hex[:12]
     dest = 'code/'+tag+'.py'
     output = 'output/'+tag+'.pt'
@@ -395,8 +514,9 @@ os.environ['TONGJI_OUTPUT']=str(target)
 {prepare_data(opts)}
 sys.argv=[{dest!r}]
 _ = runpy.run_path(str(Path.home()/{dest!r}),run_name='__main__')
-if target.is_file() and target.stat().st_size <= 16777216:
-    print('TONGJI_SHA256',hashlib.sha256(target.read_bytes()).hexdigest(),flush=True)
+{inspect.getsource(export_weights)}
+if target.is_file():
+    print('TONGJI_RESULT {tag}', *export_weights(target), flush=True)
 """
         call('start',kernel=kid,code=code,id=mid)
         end = time.monotonic()+opts.timeout
@@ -413,21 +533,13 @@ if target.is_file() and target.stat().st_size <= 16777216:
             if state['done']:
                 break
             lab.wait_for_timeout(400)
-        digest = re.search(r'TONGJI_SHA256 ([0-9a-f]{64})',tail)
-        if digest:
-            result = api('GET','contents/'+output+'?type=file&format=base64')
-            data = base64.b64decode(result['content'])
-            if hashlib.sha256(data).hexdigest()!=digest[1]:
-                raise IOError('权重校验失败')
-            opts.out.mkdir(parents=True, exist_ok=True)
-            path = opts.out/(tag+'.pt')
-            with path.open('xb') as f:
-                f.write(data)
-            log('权重校验一致',path,len(data),'bytes')
-        elif opts.command == 'smoke':
+        result = re.search(r'TONGJI_RESULT '+tag+r' (file|parts) ([0-9a-f]{64})',tail)
+        if result:
+            receive_weights(api,opts.out/(tag+'.pt'),*result.groups())
+        elif opts.command == 'smoke' or opts.test:
             raise RuntimeError('未收到测试权重')
         else:
-            log('训练完成。未生成小于等于 16 MiB 的 TONGJI_OUTPUT 文件，请在云端 output/ 查看结果。')
+            log('训练完成，未收到 TONGJI_OUTPUT 文件，请在云端 output/ 查看结果。')
     finally:
         try:
             call('close',id=mid)
@@ -437,22 +549,24 @@ if target.is_file() and target.stat().st_size <= 16777216:
 
 def parse(argv):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command', choices=['status','smoke','run','upload'],nargs='?',default='status')
+    p.add_argument('command', choices=['login','status','smoke','run','upload'],nargs='?',default='status')
     p.add_argument('--script', type=Path, help='运行一个受信任的独立 Python 文件')
     data=p.add_mutually_exclusive_group()
     data.add_argument('--data',type=Path,help='上传单个数据文件到我的文件')
     data.add_argument('--remote-data',help='复用已上传的 my-files 文件名')
     p.add_argument('--digest',help='复用远程文件时可选的 SHA-256')
     p.add_argument('--upload-timeout',type=int,default=1800)
-    p.add_argument('--task',required=True,help='训练工作台中的任务名')
-    p.add_argument('--instance',required=True,help='任务名旁显示的实例 ID')
-    p.add_argument('--out',type=Path,default=Path.cwd()/'artifacts'/'tongji-gpu')
+    p.add_argument('--task',help='用户决定的新任务名，指定旧实例时用于核对')
+    p.add_argument('--instance',help='指定旧实例 ID，省略时 run/smoke 创建新实例')
+    p.add_argument('--workspace',type=Path,default=Path.cwd(),help='项目目录，默认当前工作目录')
+    p.add_argument('--test',action='store_true',help='测试用 run，结束后删除本次新建实例')
+    p.add_argument('--out',type=Path)
     p.add_argument('--timeout',type=int,default=1200,help='内核执行时限，单位秒')
     p.add_argument('--start-timeout',type=int,default=120)
     p.add_argument('--login-timeout',type=int,default=300)
-    p.add_argument('--remember',action='store_true',help='使用 Windows DPAPI 加密保存平台会话')
-    p.add_argument('--ask-login',action='store_true',help='需要时在终端输入学校账号和密码')
-    p.add_argument('--headless',action='store_true',help='使用已登录的独立配置')
+    p.add_argument('--remember',action='store_true',help=argparse.SUPPRESS)
+    p.add_argument('--ask-login',action='store_true',help=argparse.SUPPRESS)
+    p.add_argument('--headless',action='store_true',help='使用本机保存的登录凭证后台运行，凭证失效时直接报错')
     o=p.parse_args(argv)
     if (o.command=='run') != bool(o.script):
         p.error('run 需要 --script，其他命令不接受 --script')
@@ -462,18 +576,26 @@ def parse(argv):
         p.error('仅 run 或 upload 可指定数据文件')
     if o.digest and not o.remote_data:
         p.error('--digest 需与 --remote-data 一起使用')
-    if not re.fullmatch('notebook-[a-zA-Z0-9-]+',o.instance) or not o.task.strip():
-        p.error('请检查任务名与实例 ID')
-    if o.headless and not (o.remember or o.ask_login):
-        p.error('无头模式需要 --remember 或 --ask-login')
+    if o.task is not None and (not o.task.strip() or o.task != o.task.strip()):
+        p.error('请检查任务名')
+    if o.instance is not None and not re.fullmatch('notebook-[a-zA-Z0-9-]+',o.instance):
+        p.error('请检查实例 ID')
+    if o.command == 'status' and not o.instance:
+        p.error('查状态需要 --instance')
+    if o.command in ('run','smoke') and not (o.instance or o.task):
+        p.error('请提供用户决定的 --task 新任务名，或指定旧实例 --instance')
+    if o.test and o.command != 'run':
+        p.error('--test 只适用于 run，smoke 自动清理新实例')
+    o.out = o.out or o.workspace/'artifacts'/'tongji-gpu'
     if min(o.timeout,o.start_timeout,o.login_timeout,o.upload_timeout) <= 0:
         p.error('时间上限必须为正')
     return o
 
 
-def run(page, argv):
-    opts = parse(argv)
+def run(page, opts):
     source = None
+    if opts.command in ('status','smoke','run'):
+        record_path(opts.workspace, opts.instance or 'new')
     check_data(opts)
     if opts.command in ('run','smoke'):
         path = opts.script
@@ -483,23 +605,43 @@ def run(page, argv):
         compile(source,str(path or 'smoke.py'),'exec')
     page.set_default_timeout(12000)
     wait_login(page, opts)
+    if opts.command == 'login':
+        log('已登录同济 AGI，已更新本机加密会话。')
+        return
     if opts.data:
         upload_data(page,opts)
         if opts.command=='upload':
             return
         page.goto(PORTAL,wait_until='domcontentloaded')
-    row = task_row(page,opts)
-    log(opts.task,opts.instance,'已停止' if stopped(row) else '运行中或状态待确认')
-    if opts.command=='status':
+    if opts.command == 'status':
+        row = resolve_instance(page, opts)
+        record_instance(opts)
+        log(opts.task,opts.instance,'已停止' if stopped(row) else '运行中或状态待确认')
         return
-    if not stopped(row):
-        raise RuntimeError('拒绝接管未停止的实例')
-    previous = started_at(row)
+    created = not opts.instance
+    if created:
+        with instance_lock('create-'+opts.task):
+            create_instance(page, opts)
+    with instance_lock(opts.instance):
+        row = None
+        if not created:
+            row = resolve_instance(page, opts)
+            record_instance(opts)
+            if not stopped(row):
+                raise RuntimeError('拒绝接管未停止的实例')
+        execute(page, row, opts, source, created)
+
+
+def execute(page, row, opts, source, created):
+    previous = None if created else started_at(row)
     stamp = None
     lab = None
     base = '/nb/'+opts.instance+'/'
     try:
-        stamp = start(page,row,opts)
+        if created:
+            record_instance(opts)
+            row = task_row(page, opts)
+        stamp = wait_started(page,row,opts) if created and not stopped(row) else start(page,row,opts)
         log('实例运行中',stamp)
         lab = open_lab(page,row,base)
         train(lab,opts,base,source)
@@ -512,14 +654,23 @@ def run(page, argv):
         except BaseException:
             log('警告：未确认释放，请立即在平台查看',opts.task,PORTAL)
             raise
+        else:
+            if created and (opts.command == 'smoke' or opts.test):
+                try:
+                    delete_test_instance(page, opts)
+                except Exception:
+                    log('测试实例已停机，删除待核对', opts.task, opts.instance, PORTAL)
+                    raise
         finally:
             signal.signal(signal.SIGINT,old)
             if lab and not lab.is_closed():
                 lab.close()
 
 
-def open_context(browser, remember):
+def open_context(browser, remember=True, *, headless=False):
     state=recall_state() if remember else None
+    if not state and headless:
+        raise RuntimeError('没有可用的本机凭证。'+LOGIN_HINT)
     tab=state.pop('tab',{}) if state else {}
     ctx=browser.new_context(storage_state=state)
     if tab:
@@ -556,12 +707,11 @@ def instance_lock(instance):
 def main():
     argv = sys.argv[1:]
     opts = parse(argv)
-    guard = instance_lock(opts.instance) if opts.command in ('smoke','run') else nullcontext()
-    with guard, sync_playwright() as pw:
+    with sync_playwright() as pw:
         browser = pw.chromium.launch(channel='chrome',headless=opts.headless,chromium_sandbox=True)
-        ctx = open_context(browser,opts.remember)
+        ctx = open_context(browser,headless=opts.headless)
         try:
-            run(ctx.new_page(),argv)
+            run(ctx.new_page(),opts)
         finally:
             ctx.close()
             browser.close()
@@ -570,7 +720,7 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (RuntimeError,TimeoutError) as exc:
+    except (RuntimeError,TimeoutError,ValueError,OSError) as exc:
         sys.exit(str(exc))
     except BrowserError as exc:
         # Avoid printing browser error traces containing redirected login URLs.
