@@ -2,12 +2,83 @@
 .env
 .env.*
 !.env.example
+.envrc.local
+.netrc
+_netrc
+.pypirc
+.npmrc.local
+.git-credentials
+.aws/credentials
+.ssh/
+.secrets/
+.secrets
+.credentials
+.token
+.password
+credentials
+credentials.json
+credentials.*.json
+credentials.yaml
+credentials.yml
+credentials.toml
+credentials.txt
+client_secret*.json
+service-account*.json
+service_account*.json
+secret.json
+secrets.json
+secrets.yaml
+secrets.yml
+secrets.toml
+secrets.txt
+password.txt
+passwords.txt
+token.txt
+token.json
+tokens.json
+api_key.txt
+api-key.txt
+access_token.txt
+refresh_token.txt
 *.pem
 *.key
+*.p12
+*.pfx
+*.ppk
+id_rsa
+id_ed25519
+id_ecdsa
+id_dsa
 
 # 平台登录会话与实例锁（正常位于 %LOCALAPPDATA%，此处仅作兜底）
+TongjiNotebookAgent/
+agi-session.*
 *.bin
 locks/
+
+# Playwright 登录状态与 Cookie
+playwright/.auth/
+.auth/
+storage_state*.json
+storage-state*.json
+storageState*.json
+playwright-state*.json
+auth.json
+cookie.json
+cookies.json
+cookies.*.json
+cookies.txt
+cookie.txt
+Cookies
+Cookies-journal
+
+# 项目记录、作业状态、临时传输与分片缓存
+.tongji-gpu/
+.tongji-jobs/
+.tongji-venv/
+.tj-*/
+tj-transfer-*/
+tongji-data-*/
 
 # 训练产物
 artifacts/
@@ -19,6 +90,9 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+.conda/
+.tox/
+.nox/
 
 # 编辑器与系统文件
 .vscode/

@@ -1,3 +1,3 @@
 interface:
-  display_name: "同济 GPU 训练"
-  short_description: "在同济 AGI 上传数据、运行 PyTorch 训练、下载权重并释放显卡"
+  display_name: "同济 GPU 实例与作业"
+  short_description: "管理同济 AGI 实例，传输项目、安装依赖、执行和监控作业并核对停机"

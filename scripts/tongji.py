@@ -1,4 +1,4 @@
-"""同济 AGI Notebook Lab 单任务运行器。默认仅查询状态。"""
+"""同济 AGI Notebook Lab 实例和作业管理。默认仅查询状态。"""
 import argparse
 from contextlib import contextmanager
 import json
@@ -23,7 +23,7 @@ TASK_API = 'https://agi.tongji.edu.cn/api/v1/training/notebook-tasks'
 SKILL_DIR = Path(__file__).resolve().parents[1]
 LOGIN_HINT = f'请在本机交互终端执行 python -B -u "{Path(__file__).resolve()}" login，输入同济账号和密码（密码隐藏）。'
 BRIDGE = r'''// Runs inside this task's JupyterLab page. Browser session credentials stay there.
-async ({base, op, route, method, body, kernel, code, id}) => {
+async ({base, op, route, method, body, kernel, code, id, stdoutOnly}) => {
   if (location.origin !== 'https://agi.tongji.edu.cn' ||
       !location.pathname.startsWith(base + 'lab')) throw Error('Unexpected Lab URL');
   const api = base + 'api/';
@@ -63,7 +63,7 @@ async ({base, op, route, method, body, kernel, code, id}) => {
       const m = JSON.parse(ev.data);
       if (m.parent_header?.msg_id !== id) return;
       const kind = m.header.msg_type, c = m.content;
-      if (kind === 'stream') job.logs.push(c.text);
+      if (kind === 'stream' && (!stdoutOnly || c.name === 'stdout')) job.logs.push(c.text);
       if (kind === 'status' && c.execution_state === 'idle') job.idle = true;
       if (kind === 'execute_reply' && c.status === 'ok') job.ok = true;
       if (kind === 'error' || (kind === 'execute_reply' && c.status !== 'ok'))
@@ -160,16 +160,26 @@ def password_login(page):
         }"""):
             raise RuntimeError('统一认证表单已改变，取消输入。')
         return form
+    def redirected():
+        # Pump Playwright events queued while synchronous console input was blocked.
+        page.wait_for_timeout(250)
+        return (page.url.split('?')[0] != IAM_PAGE or
+                not page.locator('form#authen1Form:visible').count())
+
     fields()
-    user=input('同济工号/学号：').strip()
+    user=input('同济工号/学号（若已在网页登录，请直接回车）：').strip()
+    if redirected():
+        return
     if not user:
         raise RuntimeError('登录已取消')
     with warnings.catch_warnings():
         warnings.simplefilter('error',getpass.GetPassWarning)
-        secret=getpass.getpass('同济密码（隐藏输入，仅提交一次）：')
-    if not secret:
-        raise RuntimeError('登录已取消')
+        secret=getpass.getpass('同济密码（隐藏输入，仅提交一次，若已在网页登录请直接回车）：')
     try:
+        if redirected():
+            return
+        if not secret:
+            raise RuntimeError('登录已取消')
         fields().locator('input[name="j_username"]:visible').fill(user)
         fields().locator('input[name="j_password"][type=password]:visible').fill(secret)
         button(fields(),'登录').click()
@@ -179,6 +189,15 @@ def password_login(page):
 
 def wait_login(page, opts):
     """有本机保存的登录凭证就直接进入平台；凭证失效时在终端输入账号密码。"""
+    try:
+        return _wait_login(page, opts)
+    except BrowserError as exc:
+        if page.is_closed() or type(exc).__name__ == 'TargetClosedError':
+            raise RuntimeError('登录窗口已关闭，未确认保存凭证。请重新登录，等待终端提示成功后再关闭窗口。') from None
+        raise
+
+
+def _wait_login(page, opts):
     if page.url.split('?')[0] != PORTAL:
         page.goto(PORTAL, wait_until='domcontentloaded', timeout=60000)
     end = time.monotonic()+(30 if opts.headless else opts.login_timeout)
@@ -195,7 +214,7 @@ def wait_login(page, opts):
                 clicked=True
                 sso.click()
                 continue
-        if url==IAM_PAGE and not submitted and page.locator('form#authen1Form:visible').count():
+        if url==IAM_PAGE and not opts.browser_login and not submitted and page.locator('form#authen1Form:visible').count():
             if opts.headless or not sys.stdin.isatty():
                 raise RuntimeError('登录凭证缺失或已失效。'+LOGIN_HINT)
             # 有界面模式下直接使用统一认证表单，密码隐藏输入，只提交一次。
@@ -213,11 +232,11 @@ def wait_login(page, opts):
     raise TimeoutError('未完成认证，请使用有界面模式检查登录、验证码或二次验证。')
 
 
-def record_path(workspace, instance):
+def record_path(workspace, instance, group='instances'):
     root = workspace.resolve(strict=True)
     if not root.is_dir():
         raise ValueError('请指定项目工作区目录')
-    folder = root / '.tongji-gpu' / 'instances'
+    folder = root / '.tongji-gpu' / group
     path = folder / (instance + '.json')
     resolved = path.resolve()
     if (not resolved.is_relative_to(root) or resolved.is_relative_to(SKILL_DIR)
@@ -302,7 +321,7 @@ def create_instance(page, opts):
 def delete_test_instance(page, opts):
     row = task_row(page, opts)
     if not stopped(row):
-        raise RuntimeError('测试实例未确认停止，不能删除')
+        raise RuntimeError('实例未确认停止，不能删除')
     button(row, '删除').click()
     dialog = page.locator('[role=dialog]:visible, [role=alertdialog]:visible')
     dialog.get_by_text(opts.task, exact=False).first.wait_for()
@@ -310,9 +329,9 @@ def delete_test_instance(page, opts):
     dialog.wait_for(state='hidden')
     page.goto(PORTAL, wait_until='domcontentloaded')
     if any(x['container_name'] == opts.instance for x in task_list(page)):
-        raise RuntimeError('未确认测试实例已删除')
+        raise RuntimeError('未确认实例已删除')
     record_instance(opts, deleted=True)
-    log('已确认删除测试实例', opts.task, opts.instance)
+    log('已确认删除实例' if opts.command == 'delete' else '已确认删除测试实例', opts.task, opts.instance)
 
 
 def task_row(page, opts):
@@ -548,8 +567,10 @@ if target.is_file():
             log('测试内核已关闭。')
 
 def parse(argv):
+    import manager
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command', choices=['login','status','smoke','run','upload'],nargs='?',default='status')
+    p.add_argument('command', choices=['login','status','smoke','run','upload',*manager.COMMANDS],nargs='?',default='status')
+    manager.arguments(p)
     p.add_argument('--script', type=Path, help='运行一个受信任的独立 Python 文件')
     data=p.add_mutually_exclusive_group()
     data.add_argument('--data',type=Path,help='上传单个数据文件到我的文件')
@@ -567,10 +588,14 @@ def parse(argv):
     p.add_argument('--remember',action='store_true',help=argparse.SUPPRESS)
     p.add_argument('--ask-login',action='store_true',help=argparse.SUPPRESS)
     p.add_argument('--headless',action='store_true',help='使用本机保存的登录凭证后台运行，凭证失效时直接报错')
+    p.add_argument('--browser-login',action='store_true',help='仅用于 login，在浏览器中完成全部登录步骤')
     o=p.parse_args(argv)
-    if (o.command=='run') != bool(o.script):
+    if o.browser_login and (o.command != 'login' or o.headless):
+        p.error('--browser-login 仅适用于有界面模式的 login')
+    manager.validate(p, o)
+    if (o.command=='run' and not o.managed) != bool(o.script):
         p.error('run 需要 --script，其他命令不接受 --script')
-    if o.command=='upload' and not o.data:
+    if o.command=='upload' and not o.managed and not o.data:
         p.error('upload 需要 --data')
     if (o.data or o.remote_data) and o.command not in ('run','upload'):
         p.error('仅 run 或 upload 可指定数据文件')
@@ -593,6 +618,9 @@ def parse(argv):
 
 
 def run(page, opts):
+    if opts.managed:
+        import manager
+        return manager.dispatch(sys.modules[__name__], page, opts)
     source = None
     if opts.command in ('status','smoke','run'):
         record_path(opts.workspace, opts.instance or 'new')
@@ -685,18 +713,26 @@ def open_context(browser, remember=True, *, headless=False):
 
 
 @contextmanager
-def instance_lock(instance):
+def instance_lock(instance, *, on_busy=None):
     """Prevent overlapping starts from multiple local project sessions."""
+    import errno
     import msvcrt
     directory = STATE.parent / 'locks'
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / (hashlib.sha256(instance.lower().encode()).hexdigest()+'.lock')
     with path.open('a+b') as handle:
         handle.seek(0)
-        try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError as exc:
-            raise RuntimeError('其他本地进程正在操作这个实例，请先检查任务状态。') from exc
+        while True:
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EDEADLK, errno.EAGAIN):
+                    raise
+                if on_busy is None:
+                    raise RuntimeError('其他本地进程正在操作这个实例，请先检查任务状态。') from exc
+                on_busy()
+                time.sleep(2)
         try:
             yield
         finally:
@@ -705,9 +741,16 @@ def instance_lock(instance):
 
 
 def main():
+    import manager
     argv = sys.argv[1:]
     opts = parse(argv)
-    with sync_playwright() as pw:
+    if opts.command == 'login' and not opts.headless:
+        if opts.browser_login:
+            log('请在浏览器中完成登录，凭证保存后窗口会自动关闭。')
+        else:
+            log('如需登录，请在终端输入学号和密码，浏览器仅用于二次验证。请等待窗口自动关闭。')
+            log('若已在网页登录，请在终端直接回车。全程使用浏览器可运行 login --browser-login。')
+    with manager.watch_status(sys.modules[__name__], opts), sync_playwright() as pw:
         browser = pw.chromium.launch(channel='chrome',headless=opts.headless,chromium_sandbox=True)
         ctx = open_context(browser,headless=opts.headless)
         try:
